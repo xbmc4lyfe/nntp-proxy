@@ -169,6 +169,16 @@ impl NntpProxyBuilder {
             .collect();
 
         let connection_providers = connection_providers?;
+        if self.config.routing.stat_reserve == crate::config::StatReserve::Auto {
+            for provider in &connection_providers {
+                provider.enable_stat_reserve();
+                info!(
+                    "STAT reserve for '{}': {} connection(s) downloads may not hold",
+                    provider.name(),
+                    provider.stat_reserve_size()
+                );
+            }
+        }
 
         let buffer_pool = BufferPool::new(
             BufferSize::try_new(self.buffer_size.unwrap_or(memory.buffer_pool_size))
@@ -568,6 +578,23 @@ mod tests {
 
         assert_eq!(proxy.servers().len(), 3);
         assert_eq!(proxy.router.backend_count(), 3);
+    }
+
+    #[test]
+    fn test_builder_turns_on_the_stat_reserve_only_when_configured() {
+        for (setting, reserved) in [
+            (crate::config::StatReserve::Off, false),
+            (crate::config::StatReserve::Auto, true),
+        ] {
+            let mut config = create_test_config();
+            config.routing.stat_reserve = setting;
+            let proxy = NntpProxyBuilder::new(config)
+                .build_sync()
+                .expect("Failed to build proxy");
+            for provider in proxy.connection_providers() {
+                assert_eq!(provider.stat_reserve_size() > 0, reserved);
+            }
+        }
     }
 
     #[test]

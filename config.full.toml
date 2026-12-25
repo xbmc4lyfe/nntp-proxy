@@ -53,6 +53,13 @@ adaptive_precheck = false
 #   "off"                     - never prefetch; the retry STAT sweep after a
 #                               primary-tier 430 still runs
 lower_tier_stat_prefetch = "first-attempt"
+# Keep a few connections of each backend that downloads may not hold, so a
+# client's STAT doesn't wait behind a full-speed download. No extra
+# connections are opened:
+#   "off" (default) - downloads may hold every connection
+#   "auto"          - none on a backend with 3 connections or fewer, 1 up to 8,
+#                     2 above; shrinks while downloads wait and it goes unused
+stat_reserve = "off"
 
 # Work out which servers share a backbone (one article store) from the article
 # numbers they report, so a 430 from one skips the rest:

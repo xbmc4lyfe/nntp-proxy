@@ -49,6 +49,10 @@ pub(crate) enum DirectResponse {
     SingleLine(Box<[u8]>),
 }
 
+/// A precheck step at least this slow is logged at debug level, so slow
+/// STATs can be told apart: connection wait, backend reply or tier order.
+const SLOW_STEP: std::time::Duration = std::time::Duration::from_millis(300);
+
 /// Result of querying a backend for an article.
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
@@ -261,7 +265,18 @@ async fn bounded_backend_query(
     if !is_wanted(wanted) {
         return Ok(QueryAttemptResult::Error);
     }
-    let Some(conn) = checkout_while_wanted(deps, provider, wanted).await else {
+    let checkout_started = tokio::time::Instant::now();
+    let checkout = checkout_while_wanted(deps, provider, wanted).await;
+    let checkout_wait = checkout_started.elapsed();
+    if checkout_wait >= SLOW_STEP {
+        tracing::debug!(
+            backend = backend.backend_id().as_index(),
+            wait_ms = checkout_wait.as_millis() as u64,
+            ok = checkout.is_some(),
+            "precheck waited for a connection"
+        );
+    }
+    let Some(conn) = checkout else {
         return Ok(QueryAttemptResult::Error);
     };
     // The query passes the same instant to its status-line read, so a reply
@@ -286,7 +301,10 @@ async fn checkout_while_wanted(
     provider: &crate::pool::DeadpoolConnectionProvider,
     wanted: Option<&StillWanted>,
 ) -> Option<crate::pool::connection_guard::IdleConnection> {
-    let budget = deps.router.article_admission().probe();
+    // A client usually waits for this answer, so it may use the STAT reserve,
+    // and so may the recheck of an article found in the availability cache.
+    // The background prefetch shares this budget but must not.
+    let budget = deps.router.article_admission().probe().light();
     let Some(wanted) = wanted else {
         return provider.checkout_for_attempt(budget).await.ok();
     };
@@ -613,10 +631,25 @@ async fn query_stat_staggered(
 
     launch_next_tier(&mut next_tier, &learned, &mut pending);
 
+    let started = tokio::time::Instant::now();
     while let Some(result) = pending.next().await {
         let Ok((tier_index, result)) = result else {
             continue;
         };
+        if started.elapsed() >= SLOW_STEP {
+            let (backend, outcome) = match &result {
+                QueryResult::Found(id, _) => (Some(id.as_index()), "found"),
+                QueryResult::Missing(backend) => (Some(backend.backend_id().as_index()), "430"),
+                QueryResult::Error => (None, "error"),
+            };
+            tracing::debug!(
+                ?backend,
+                tier = tiers.get(tier_index).copied(),
+                outcome,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "slow STAT precheck answer"
+            );
+        }
         let answered_430 = match result {
             QueryResult::Found(id, response) => {
                 drain_stat_queries(deps, msg_id, pending);
@@ -651,6 +684,10 @@ async fn query_stat_staggered(
     if all_slots_missing(deps, &tiers, &learned) {
         RacingQueryOutcome::Missing(learned)
     } else {
+        tracing::debug!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "STAT precheck inconclusive; routing the STAT"
+        );
         RacingQueryOutcome::Inconclusive(learned)
     }
 }

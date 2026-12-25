@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `[routing] stat_reserve = "auto"` (default `"off"`) keeps one or two connections of each backend that downloads can't hold, so a client's `STAT` no longer waits behind a full-speed download. It opens no extra connections. Under a download that filled every connection, half of the `430` answers came in 0.3 to 0.6 seconds instead of 1.0 to 1.6, at the same download speed. See [`[routing]`](docs/operator/configuration.md#routing).
+
 - Backbone audits: the proxy samples recent `430`s from backbones shared by several servers and every 10 minutes asks the rest of that backbone for those articles. A pair where one keeps having articles the other answered `430` for (at least 3, and at least 2% of checks) stops sharing `430`s, even when their article numbers match or the config names one backbone for both, catching resellers of one backbone with different takedowns. See [Backbones](docs/operator/configuration.md#detection).
 
 - Backbone detection (`[routing] backbone_detection`, default `"annotate"`): about 15 seconds after startup and every 6 hours, the proxy compares each server's `LIST ACTIVE` article numbers and retention on a few busy groups. Servers reading one article store share their `430`s, even with `backbone` unset (now the same as `"auto"`). A configured `backbone` that the numbers contradict is corrected while running, with an INFO line. Servers are regrouped without a restart, and findings are written into the config file as `# backbone-check` comments (`"apply"` only logs; `"off"` disables detection). Known backbones and reseller brands are in `src/backbone/backbones.toml`, used only to name groups. See [Backbones](docs/operator/configuration.md#backbones).
@@ -47,6 +49,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `[routing].lower_tier_stat_prefetch` controls the background lower-tier `STAT` probes for `ARTICLE`/`BODY`: `"first-attempt"` (default), `"after-primary-miss"`, or `"off"`. The probes are overhead on small lower-tier pools when the primary tier rarely misses.
 
 ### Changed
+
+- With `adaptive_precheck = true`, a `STAT` for a missing article gets its `430` sooner. A lower tier now starts at the first `430` from the tier above it, and the proxy answers as soon as every backbone has replied, without waiting for its other servers. For one client on an idle proxy, half of the `430`s came within 0.5 seconds instead of 0.7.
 
 - A backend whose hostname resolves to several addresses now opens each new connection to the address with the fewest live connections from that backend, instead of following a rotation counter shared by every backend. Some providers limit throughput per server address (one address with 100 connections gave about 75 MB/s; two with 50 each gave 99.5 MB/s), and the shared counter had left one provider's four addresses at 46/22/47/25 connections.
 - A cache-miss `ARTICLE`, `BODY`, or `HEAD` with `store_article_bodies = true` now reaches the client as the backend sends it. The proxy used to capture the whole response, up to 4 MiB, before writing its first byte. Each read is now written first and then kept for the cache. A response that outgrows the retention limit keeps streaming and is not cached. A client that disconnects partway leaves nothing in the cache, and the backend response is still drained so the connection can be reused.
