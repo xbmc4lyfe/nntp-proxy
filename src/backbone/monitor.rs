@@ -288,7 +288,7 @@ impl Detector {
 
     fn annotate(&self, path: &std::path::Path, notes: &[(String, String)]) {
         static UNWRITABLE_REPORTED: AtomicBool = AtomicBool::new(false);
-        let date = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let date = time::UtcDateTime::now().date().to_string();
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(error) => {
