@@ -558,7 +558,9 @@ impl MetricsStore {
         // Create StatsFile
         let stats_file = StatsFile {
             version: STATS_FILE_VERSION,
-            saved_at: chrono::Utc::now().to_rfc3339(),
+            saved_at: time::UtcDateTime::now()
+                .format(&time::format_description::well_known::Rfc3339)
+                .context("Failed to format the stats save time")?,
             global: PersistedGlobal {
                 total_connections: self.total_connections.load(Ordering::Relaxed),
             },
