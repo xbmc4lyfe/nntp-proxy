@@ -4153,6 +4153,47 @@ mod tests {
         assert_connection_returned_idle(&router, 2);
     }
 
+    /// The prefetch serves a download, so it waits like one and leaves the
+    /// reserved connection to `STAT`s that a client waits for.
+    #[tokio::test]
+    async fn non_primary_stat_prefetch_leaves_the_stat_reserve_alone() {
+        let session = test_session();
+        let (primary, _stats, _bodies) = spawn_stat_missing_probe_server().await;
+        let (port, stats, _bodies) = spawn_stat_missing_probe_server().await;
+        let provider = |port| {
+            DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                .max_connections(4)
+                .stat_missing(true)
+                .build()
+                .unwrap()
+        };
+        let lower_tier = provider(port);
+        lower_tier.enable_stat_reserve();
+        let router = router_with_tiered_backends([(provider(primary), 0), (lower_tier.clone(), 1)]);
+        let mut downloads = Vec::new();
+        for _ in 0..3 {
+            downloads.push(lower_tier.checkout_connection_guard().await.unwrap());
+        }
+
+        session.spawn_non_primary_tier_stat_prefetch(
+            &router,
+            &request_context(b"BODY <missing@example.com>\r\n"),
+            &ArticleAvailability::new(),
+            SuppressedBackends::empty(),
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(stats.load(Ordering::SeqCst), 0, "it took the reserve");
+
+        assert!(downloads.pop().is_some());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while stats.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the prefetch should run once a download is done");
+    }
+
     /// Unrequested bytes queued behind the STAT reply. The 430 itself was
     /// fully framed, so it must still count while the socket is retired.
     const STAT_430_WITH_STRAY_REPLY: &[u8] = b"430 Missing\r\n223 0 <stray@example.com>\r\n";
