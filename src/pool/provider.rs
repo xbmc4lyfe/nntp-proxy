@@ -969,12 +969,45 @@ impl DeadpoolConnectionProvider {
         }
     }
 
+    /// [`Self::checkout_for_attempt`], but leave the pool's queue once
+    /// `unwanted` resolves. `None` means it left. Only waiting is given up: a
+    /// connection this checkout has started to open is finished and returned,
+    /// because dropping it would waste a login and pass its slot to the next
+    /// waiter, which could do the same.
+    pub(crate) async fn checkout_unless(
+        &self,
+        budget: super::admission::CheckoutBudget,
+        unwanted: impl std::future::Future<Output = ()>,
+    ) -> Option<
+        Result<
+            crate::pool::connection_guard::IdleConnection,
+            crate::connection_error::ConnectionError,
+        >,
+    > {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let opening = Arc::new(AtomicBool::new(false));
+        let checkout = super::deadpool_connection::OPENING
+            .scope(Arc::clone(&opening), self.checkout_for_attempt(budget));
+        tokio::pin!(checkout);
+        tokio::select! {
+            biased;
+            conn = &mut checkout => return Some(conn),
+            () = unwanted => {}
+        }
+        if opening.load(Ordering::Relaxed) {
+            Some(checkout.await)
+        } else {
+            None
+        }
+    }
+
     /// Take a connection only if one is free now, without joining the queue.
     /// `Ok(None)` means the checkout would have waited. Pool status screens
     /// out a full pool cheaply and keeps the take from jumping queued
     /// waiters; the non-blocking take then decides, so concurrent callers
     /// that all saw one free connection cannot all get it.
-    async fn checkout_if_free(
+    pub(crate) async fn checkout_if_free(
         &self,
     ) -> Result<
         Option<crate::pool::connection_guard::IdleConnection>,
