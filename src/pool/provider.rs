@@ -1081,7 +1081,7 @@ impl DeadpoolConnectionProvider {
     /// out a full pool cheaply and keeps the take from jumping queued
     /// waiters; the non-blocking take then decides, so concurrent callers
     /// that all saw one free connection cannot all get it.
-    pub(crate) async fn checkout_if_free(
+    async fn checkout_if_free(
         &self,
     ) -> Result<
         Option<crate::pool::connection_guard::IdleConnection>,
