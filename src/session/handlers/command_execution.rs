@@ -1552,7 +1552,7 @@ impl ClientSession {
         );
         let request_kind = request.kind();
         let provider_for_salvage = provider.clone();
-        let conn_for_salvage = response.into_connection_for_health_check();
+        let (conn_for_salvage, reserve_permit) = response.into_connection_for_health_check();
         tokio::spawn(async move {
             tracing::debug!(
                 backend = ?backend_id,
@@ -1560,6 +1560,7 @@ impl ClientSession {
                 "Attempting to salvage connection after Invalid response"
             );
             crate::pool::salvage_with_health_check(conn_for_salvage, provider_for_salvage).await;
+            drop(reserve_permit);
         });
     }
 
@@ -1722,8 +1723,11 @@ impl ClientSession {
                 conn.fail_client();
             }
             BackendConnectionOutcome::BackendHealthy => {
+                // A later BODY of the batch could reuse a kept connection, so
+                // one from the STAT reserve goes back at once.
                 if let Some(slot) = backend_connection
                     && slot.is_none()
+                    && !conn.may_be_reserved()
                 {
                     let status = conn.provider_status_counts();
                     debug!(
@@ -4960,6 +4964,82 @@ mod tests {
             (1, 1),
             "each backend's 430 from the precheck answers the request; none is asked twice"
         );
+    }
+
+    /// While downloads hold their whole share, a client's `STAT` and its
+    /// precheck use the reserved connection. It then goes back to the pool: a
+    /// `BODY` later in the batch must not get it.
+    #[tokio::test]
+    async fn stat_uses_the_reserved_connection_and_gives_it_back() {
+        for adaptive_precheck in [false, true] {
+            let addr: std::net::SocketAddr = "127.0.0.1:9999".parse().unwrap();
+            let session = crate::session::ClientSession::builder(
+                ClientAddress::from(addr),
+                BufferPool::new(BufferSize::try_new(8192).unwrap(), 4),
+                Arc::new(AuthHandler::new(None, None).unwrap()),
+                MetricsCollector::new(1),
+            )
+            .with_adaptive_precheck(adaptive_precheck)
+            .build();
+            let (port, stats, _bodies) =
+                spawn_stat_probe_server(b"223 0 <found@example.com>\r\n").await;
+            let provider = DeadpoolConnectionProvider::builder("127.0.0.1", port)
+                .max_connections(4)
+                .build()
+                .unwrap();
+            provider.enable_stat_reserve();
+            let download = crate::pool::admission::CheckoutBudget::new(
+                Duration::from_millis(50),
+                crate::pool::admission::BacklogPolicy::Queue,
+            );
+            let mut downloads = Vec::new();
+            for _ in 0..3 {
+                downloads.push(provider.checkout_for_attempt(download).await.unwrap());
+            }
+            let router = router_with_backend(provider.clone());
+            let (mut client_writer, _client_read, _client_write) = client_writer_pair().await;
+            let mut request = request_context(b"STAT <found@example.com>\r\n");
+            let mut backend_connection = None;
+
+            let started = std::time::Instant::now();
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                session.route_and_execute_request(
+                    router,
+                    &mut request,
+                    &mut client_writer,
+                    &mut backend_connection,
+                    &mut ClientToBackendBytes::zero(),
+                    &mut BackendToClientBytes::zero(),
+                ),
+            )
+            .await
+            .expect("STAT should not hang")
+            .expect("STAT should be answered");
+            let elapsed = started.elapsed();
+
+            assert_eq!(
+                stats.load(Ordering::SeqCst),
+                1,
+                "precheck {adaptive_precheck}"
+            );
+            assert!(
+                elapsed < Duration::from_millis(500),
+                "precheck {adaptive_precheck}: STAT waited {elapsed:?} for a download"
+            );
+            assert!(
+                backend_connection.is_none(),
+                "precheck {adaptive_precheck}: the batch kept the reserved connection"
+            );
+            assert_eq!(downloads.len(), 3, "still held");
+            assert!(provider.checkout_for_attempt(download).await.is_err());
+            assert!(
+                provider
+                    .checkout_for_attempt(download.light())
+                    .await
+                    .is_ok()
+            );
+        }
     }
 
     #[test]

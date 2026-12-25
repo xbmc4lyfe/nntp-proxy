@@ -581,6 +581,23 @@ mod tests {
     }
 
     #[test]
+    fn test_builder_turns_on_the_stat_reserve_only_when_configured() {
+        for (setting, reserved) in [
+            (crate::config::StatReserve::Off, false),
+            (crate::config::StatReserve::Auto, true),
+        ] {
+            let mut config = create_test_config();
+            config.routing.stat_reserve = setting;
+            let proxy = NntpProxyBuilder::new(config)
+                .build_sync()
+                .expect("Failed to build proxy");
+            for provider in proxy.connection_providers() {
+                assert_eq!(provider.stat_reserve_size() > 0, reserved);
+            }
+        }
+    }
+
+    #[test]
     fn test_builder_applies_lower_tier_stat_prefetch_to_router() {
         let mut config = create_test_config();
         config.routing.lower_tier_stat_prefetch = crate::config::LowerTierStatPrefetch::Off;

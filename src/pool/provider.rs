@@ -109,6 +109,7 @@ impl Default for CheckoutEvents {
 fn tick_connection_cap(
     pool: &Pool,
     cap: &super::connection_cap::ConnectionCap,
+    stat_reserve: &super::stat_reserve::StatReserve,
     active_cooldowns: &std::sync::atomic::AtomicUsize,
     name: &str,
     now: tokio::time::Instant,
@@ -130,8 +131,11 @@ fn tick_connection_cap(
     // Saturated means the cap itself is full, not just the pool: replacement
     // cooldowns shrink the pool below the cap, and a pool full at that
     // smaller size has not shown the provider accepts the cap, let alone one
-    // more.
-    let demand = if status.size >= cap.current() && status.available == 0 {
+    // more. With a STAT reserve, downloads stop a connection or two earlier,
+    // so holding their whole share is as full as they can make it.
+    let downloads_full =
+        status.max_size >= cap.current() && stat_reserve.download_room(status.max_size) == Some(0);
+    let demand = if downloads_full || (status.size >= cap.current() && status.available == 0) {
         PoolDemand::Saturated
     } else if client_busy == 0 && status.waiting == 0 && !checked_out_since_last_tick {
         PoolDemand::Idle
@@ -676,6 +680,7 @@ impl DeadpoolConnectionProvider {
         );
 
         let active_cooldowns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stat_reserve: Arc<super::stat_reserve::StatReserve> = Arc::default();
         let cap_shutdown_tx = (server.connection_cap
             == super::connection_cap::ConnectionCapPolicy::Adaptive)
             .then(|| {
@@ -684,6 +689,7 @@ impl DeadpoolConnectionProvider {
                     pool.clone(),
                     Arc::clone(&cap),
                     Arc::clone(&active_cooldowns),
+                    Arc::clone(&stat_reserve),
                     Arc::from(server.name.to_string()),
                     rx,
                 ));
@@ -703,7 +709,7 @@ impl DeadpoolConnectionProvider {
             is_shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             load: Arc::default(),
             pool_reduced: Arc::default(),
-            stat_reserve: Arc::default(),
+            stat_reserve,
             checkout_events: Arc::default(),
         })
     }
@@ -1281,14 +1287,14 @@ impl DeadpoolConnectionProvider {
         crate::pool::connection_guard::IdleConnection,
         crate::connection_error::ConnectionError,
     > {
-        let wait = self
-            .pool
-            .timeouts()
-            .wait
-            .unwrap_or(std::time::Duration::MAX);
+        let mut timeouts = self.pool.timeouts();
+        let started = tokio::time::Instant::now();
         let Some(permit) = self
             .stat_reserve
-            .download(|| self.max_connections_now(), wait)
+            .download(
+                || self.max_connections_now(),
+                timeouts.wait.unwrap_or(std::time::Duration::MAX),
+            )
             .await
         else {
             self.note_pool_wait_timeout();
@@ -1297,7 +1303,14 @@ impl DeadpoolConnectionProvider {
                 max_size: self.pool.status().max_size,
             });
         };
-        let conn = self.get_pooled_connection().await?;
+        // Both queues share one wait.
+        timeouts.wait = timeouts
+            .wait
+            .map(|wait| wait.saturating_sub(started.elapsed()));
+        let conn = self
+            .get_pooled_connection_with(&timeouts)
+            .await
+            .inspect_err(|err| self.log_acquisition_failure(err))?;
         Ok(
             crate::pool::connection_guard::IdleConnection::new(conn, self.clone())
                 .with_reserve(permit),
@@ -1560,6 +1573,7 @@ impl DeadpoolConnectionProvider {
         pool: Pool,
         cap: Arc<super::connection_cap::ConnectionCap>,
         active_cooldowns: Arc<std::sync::atomic::AtomicUsize>,
+        stat_reserve: Arc<super::stat_reserve::StatReserve>,
         name: Arc<str>,
         mut shutdown_rx: broadcast::Receiver<()>,
     ) {
@@ -1571,6 +1585,7 @@ impl DeadpoolConnectionProvider {
             tick_connection_cap(
                 &pool,
                 &cap,
+                &stat_reserve,
                 &active_cooldowns,
                 &name,
                 tokio::time::Instant::now(),
@@ -1584,6 +1599,7 @@ impl DeadpoolConnectionProvider {
         tick_connection_cap(
             &self.pool,
             &self.cap,
+            &self.stat_reserve,
             &self.active_cooldowns,
             &self.name,
             now,
@@ -2330,6 +2346,30 @@ mod tests {
         );
 
         drop((first, second));
+        provider.shutdown();
+    }
+
+    /// Downloads stop short of the cap when a STAT reserve is kept, and that
+    /// still counts as a full pool.
+    #[tokio::test]
+    async fn adaptive_cap_probes_while_downloads_fill_all_but_the_reserve() {
+        use crate::pool::connection_cap::{ConnectionCapPolicy, PROBE_STEP};
+        let addr = spawn_limited_login_server(usize::MAX).await;
+        let provider = capped_provider(addr, 4, ConnectionCapPolicy::Adaptive);
+        provider.enable_stat_reserve();
+        let start = tokio::time::Instant::now();
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            held.push(provider.checkout_connection_guard().await.unwrap());
+        }
+        provider.tick_connection_cap_at(start + PROBE_STEP * 2);
+        assert_eq!(provider.connection_cap(), 4, "one download still fits");
+
+        held.push(provider.checkout_connection_guard().await.unwrap());
+        provider.tick_connection_cap_at(start + PROBE_STEP * 4);
+        assert_eq!(provider.connection_cap(), 5);
+
+        drop(held);
         provider.shutdown();
     }
 

@@ -82,10 +82,9 @@ fn next_size(w: Window) -> usize {
         return current + 1;
     }
     if w.downloads_starved {
-        if w.light_peak < current {
-            return current.saturating_sub(1).max(floor(w.max_connections));
-        }
-        return current;
+        let unused = usize::from(w.light_peak < current);
+        // The pool can have grown since the reserve shrank to nothing.
+        return (current - unused).max(floor(w.max_connections));
     }
     (current + 1).min(ceiling)
 }
@@ -349,6 +348,13 @@ pub(crate) struct ReservePermit {
     claim: Claim,
 }
 
+impl ReservePermit {
+    /// Whether the connection may be a reserved one, which no download may use.
+    pub(crate) fn may_be_reserved(&self) -> bool {
+        matches!(self.claim, Claim::Light) && self.reserve.is_enabled()
+    }
+}
+
 impl Drop for ReservePermit {
     fn drop(&mut self) {
         match &mut self.claim {
@@ -401,6 +407,11 @@ mod tests {
             next_size(window(6, 1, 0, true)),
             0,
             "a small one keeps none"
+        );
+        assert_eq!(
+            next_size(window(10, 0, 0, true)),
+            1,
+            "a pool back at its full size gets its reserve back"
         );
     }
 

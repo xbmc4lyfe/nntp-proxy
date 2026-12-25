@@ -1166,7 +1166,10 @@ impl InvalidBackendResponse {
 
     pub(crate) fn into_connection_for_health_check(
         self,
-    ) -> crate::pool::deadpool_connection::PooledConnection {
+    ) -> (
+        crate::pool::deadpool_connection::PooledConnection,
+        Option<crate::pool::stat_reserve::ReservePermit>,
+    ) {
         self.conn.into_connection_for_health_check()
     }
 }

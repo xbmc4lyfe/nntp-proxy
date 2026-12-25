@@ -83,7 +83,7 @@ pub struct ConnectionGuard {
     exchange_started: Option<std::time::Instant>,
     /// Counts this checkout against its backend's STAT reserve until the
     /// guard is gone.
-    _reserve: Option<crate::pool::stat_reserve::ReservePermit>,
+    reserve: Option<crate::pool::stat_reserve::ReservePermit>,
 }
 
 /// A checked-out connection that has not started protocol I/O.
@@ -267,11 +267,28 @@ impl ConnectionGuard {
         matches!(self.phase, ConnectionPhase::Complete)
     }
 
-    /// Transfer ownership to the bounded health-check path without claiming success.
-    pub(crate) fn into_connection_for_health_check(mut self) -> PooledConnection {
-        self.conn
+    /// Whether this may be a connection kept back for `STAT`, which must go
+    /// back to the pool instead of on to a download.
+    #[must_use]
+    pub(crate) fn may_be_reserved(&self) -> bool {
+        self.reserve
+            .as_ref()
+            .is_some_and(crate::pool::stat_reserve::ReservePermit::may_be_reserved)
+    }
+
+    /// Transfer ownership to the bounded health-check path without claiming
+    /// success. The permit counts the connection until the check is done.
+    pub(crate) fn into_connection_for_health_check(
+        mut self,
+    ) -> (
+        PooledConnection,
+        Option<crate::pool::stat_reserve::ReservePermit>,
+    ) {
+        let conn = self
+            .conn
             .take()
-            .expect("ConnectionGuard::into_connection_for_health_check() called on consumed guard")
+            .expect("ConnectionGuard::into_connection_for_health_check() called on consumed guard");
+        (conn, self.reserve.take())
     }
 
     /// Get shared reference to the connection
@@ -315,14 +332,14 @@ impl IdleConnection {
                 provider,
                 phase: ConnectionPhase::Idle,
                 exchange_started: None,
-                _reserve: None,
+                reserve: None,
             },
         }
     }
 
     /// Attach the checkout's STAT reserve permit.
     pub(crate) fn with_reserve(mut self, permit: crate::pool::stat_reserve::ReservePermit) -> Self {
-        self.guard._reserve = Some(permit);
+        self.guard.reserve = Some(permit);
         self
     }
 
