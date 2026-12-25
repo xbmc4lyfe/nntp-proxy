@@ -576,7 +576,7 @@ enum FreeSlots {
 /// connection, or room to open one that login backoff won't refuse.
 /// Connections held by client leases are not free to other requests.
 fn has_free_slot(backend: &BackendInfo) -> bool {
-    let status = backend.provider.status_counts();
+    let status = backend.provider.download_counts();
     status.available > 0
         || (status.size < status.max_size && !backend.provider.login_backoff_active())
 }

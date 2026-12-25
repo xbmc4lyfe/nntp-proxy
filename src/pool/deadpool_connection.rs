@@ -1367,6 +1367,12 @@ impl TcpManager {
 // Manager trait implementation
 // ============================================================================
 
+tokio::task_local! {
+    /// Set once the checkout running in this scope starts to open a
+    /// connection. From then on, dropping the checkout wastes a login.
+    pub(super) static OPENING: Arc<std::sync::atomic::AtomicBool>;
+}
+
 impl managed::Manager for TcpManager {
     type Type = ReadyBackendConnection;
     type Error = ConnectionError;
@@ -1391,6 +1397,9 @@ impl managed::Manager for TcpManager {
             }
         };
 
+        let _ = OPENING.try_with(|opening| {
+            opening.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
         let result = self.setup_session(slot).await;
         match &result {
             Ok(_) => {

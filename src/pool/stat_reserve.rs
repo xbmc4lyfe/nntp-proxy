@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// How often the size is reconsidered.
 pub(crate) const RECOMPUTE: Duration = Duration::from_secs(5);
@@ -28,9 +29,9 @@ const TOO_FEW_CONNECTIONS: usize = 3;
 const FEW_CONNECTIONS: usize = 8;
 /// The most any backend keeps.
 const MAX_RESERVE: usize = 2;
-/// Longest a waiting download sleeps between re-checks, bounding the cost of
-/// a missed wake.
-const RECHECK: Duration = Duration::from_millis(50);
+/// How often a waiting download re-reads the pool size, which can change
+/// without a connection coming back.
+const RESYNC: Duration = Duration::from_millis(250);
 
 /// Whether a checkout is article download traffic or a latency-bound check.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -98,14 +99,22 @@ struct State {
 
 /// One backend's reserve, shared by every clone of its provider and every
 /// connection checked out from it.
+///
+/// Downloads hold their share as permits of a fair semaphore, so they get
+/// connections in the order they asked.
 #[derive(Debug)]
 pub(crate) struct StatReserve {
     enabled: AtomicBool,
     size: AtomicUsize,
-    downloads: AtomicUsize,
     light: AtomicUsize,
+    share: Arc<Semaphore>,
+    /// Permits that exist, held or free. Written with `state` locked. Above
+    /// `target` after the share shrank while downloads held all of it.
+    issued: AtomicUsize,
+    /// Permits that should exist. Written with `state` locked.
+    target: AtomicUsize,
+    waiting: AtomicUsize,
     state: Mutex<State>,
-    notify: tokio::sync::Notify,
 }
 
 impl Default for StatReserve {
@@ -114,14 +123,16 @@ impl Default for StatReserve {
         Self {
             enabled: AtomicBool::new(false),
             size: AtomicUsize::new(0),
-            downloads: AtomicUsize::new(0),
             light: AtomicUsize::new(0),
+            share: Arc::new(Semaphore::new(0)),
+            issued: AtomicUsize::new(0),
+            target: AtomicUsize::new(0),
+            waiting: AtomicUsize::new(0),
             state: Mutex::new(State {
                 window_start: Instant::now(),
                 light_peak: 0,
                 downloads_starved: false,
             }),
-            notify: tokio::sync::Notify::new(),
         }
     }
 }
@@ -130,6 +141,7 @@ impl StatReserve {
     /// Start reserving, at the full size for `max_connections`.
     pub(crate) fn enable(&self, max_connections: usize) {
         self.size.store(ceiling(max_connections), Ordering::SeqCst);
+        self.sync_share(max_connections);
         self.enabled.store(true, Ordering::SeqCst);
     }
 
@@ -137,9 +149,36 @@ impl StatReserve {
         self.enabled.load(Ordering::Relaxed)
     }
 
-    /// Current reserve size.
-    pub(crate) fn size(&self) -> usize {
-        self.size.load(Ordering::Relaxed)
+    /// Current reserve size. A pool that shrank since the size was set keeps
+    /// no more than its new size allows.
+    pub(crate) fn size(&self, max_connections: usize) -> usize {
+        self.size
+            .load(Ordering::Relaxed)
+            .min(ceiling(max_connections))
+    }
+
+    /// Downloads waiting for their share, which the pool cannot see.
+    pub(crate) fn waiting(&self) -> usize {
+        self.waiting.load(Ordering::Relaxed)
+    }
+
+    /// Connections downloads may still take, or `None` when nothing limits
+    /// them.
+    pub(crate) fn download_room(&self, max_connections: usize) -> Option<usize> {
+        self.is_enabled().then(|| {
+            let held = self
+                .issued
+                .load(Ordering::Relaxed)
+                .saturating_sub(self.share.available_permits());
+            self.limit(max_connections).saturating_sub(held)
+        })
+    }
+
+    /// Most connections downloads may hold at once.
+    fn limit(&self, max_connections: usize) -> usize {
+        max_connections
+            .saturating_sub(self.size(max_connections))
+            .max(1)
     }
 
     /// Take a light permit; never waits (light work may always use the
@@ -154,57 +193,64 @@ impl StatReserve {
         }
         ReservePermit {
             reserve: Arc::clone(self),
-            work: Work::Light,
+            claim: Claim::Light,
         }
     }
 
-    /// Take a download permit if downloads hold less than their share.
+    /// Take a download permit if downloads hold less than their share and
+    /// none is waiting for it.
     pub(crate) fn try_download(self: &Arc<Self>, max_connections: usize) -> Option<ReservePermit> {
         if !self.is_enabled() {
-            self.downloads.fetch_add(1, Ordering::SeqCst);
-            return Some(ReservePermit {
-                reserve: Arc::clone(self),
-                work: Work::Download,
-            });
+            return Some(self.permit(Claim::Unlimited));
         }
         self.maybe_recompute(max_connections);
-        let limit = max_connections.saturating_sub(self.size()).max(1);
-        let taken = self
-            .downloads
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |held| {
-                (held < limit).then_some(held + 1)
-            })
-            .is_ok();
-        if taken {
-            Some(ReservePermit {
-                reserve: Arc::clone(self),
-                work: Work::Download,
-            })
+        self.sync_share(max_connections);
+        if let Ok(permit) = Arc::clone(&self.share).try_acquire_owned() {
+            Some(self.permit(Claim::Download(Some(permit))))
         } else {
             self.state().downloads_starved = true;
             None
         }
     }
 
-    /// Wait at most `wait` for a download permit.
+    /// Wait at most `wait` for a download permit, first come, first served.
     pub(crate) async fn download(
         self: &Arc<Self>,
         max_connections: impl Fn() -> usize,
         wait: Duration,
     ) -> Option<ReservePermit> {
-        let deadline = tokio::time::Instant::now() + wait;
+        if let Some(permit) = self.try_download(max_connections()) {
+            return Some(permit);
+        }
+        let _waiting = Waiting::new(&self.waiting);
+        let acquire = Arc::clone(&self.share).acquire_owned();
+        let deadline = async {
+            match tokio::time::Instant::now().checked_add(wait) {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(acquire, deadline);
         loop {
-            let notified = self.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if let Some(permit) = self.try_download(max_connections()) {
-                return Some(permit);
+            tokio::select! {
+                biased;
+                permit = &mut acquire => {
+                    // The semaphore is never closed.
+                    return permit.ok().map(|permit| self.permit(Claim::Download(Some(permit))));
+                }
+                () = &mut deadline => return None,
+                () = tokio::time::sleep(RESYNC) => {
+                    self.maybe_recompute(max_connections());
+                    self.sync_share(max_connections());
+                }
             }
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                return None;
-            }
-            let _ = tokio::time::timeout((deadline - now).min(RECHECK), notified).await;
+        }
+    }
+
+    fn permit(self: &Arc<Self>, claim: Claim) -> ReservePermit {
+        ReservePermit {
+            reserve: Arc::clone(self),
+            claim,
         }
     }
 
@@ -212,6 +258,35 @@ impl StatReserve {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Bring the permits in line with the current limit. Permits that are
+    /// held are taken back as they are returned.
+    fn sync_share(&self, max_connections: usize) {
+        if self.limit(max_connections) == self.target.load(Ordering::SeqCst) {
+            return;
+        }
+        let _state = self.state();
+        let target = self.limit(max_connections);
+        self.target.store(target, Ordering::SeqCst);
+        let issued = self.issued.load(Ordering::SeqCst);
+        if issued < target {
+            self.issued.store(target, Ordering::SeqCst);
+            self.share.add_permits(target - issued);
+        } else {
+            let removed = self.share.forget_permits(issued - target);
+            self.issued.store(issued - removed, Ordering::SeqCst);
+        }
+    }
+
+    /// Give a download's permit back, or drop it if the share shrank.
+    fn return_permit(&self, permit: OwnedSemaphorePermit) {
+        let _state = self.state();
+        let issued = self.issued.load(Ordering::SeqCst);
+        if issued > self.target.load(Ordering::SeqCst) {
+            permit.forget();
+            self.issued.store(issued - 1, Ordering::SeqCst);
+        }
     }
 
     fn maybe_recompute(&self, max_connections: usize) {
@@ -222,7 +297,7 @@ impl StatReserve {
         if now.duration_since(state.window_start) < RECOMPUTE {
             return;
         }
-        let current = self.size();
+        let current = self.size.load(Ordering::SeqCst);
         let next = next_size(Window {
             max_connections,
             current,
@@ -232,32 +307,59 @@ impl StatReserve {
         if next != current {
             self.size.store(next, Ordering::SeqCst);
             tracing::debug!(from = current, to = next, "STAT reserve resized");
-            if next < current {
-                self.notify.notify_waiters();
-            }
         }
         state.window_start = now;
         state.light_peak = self.light.load(Ordering::SeqCst);
-        state.downloads_starved = false;
+        // A download that is still waiting stays starved in the new window.
+        state.downloads_starved = self.waiting() > 0;
+        drop(state);
+        self.sync_share(max_connections);
     }
+}
+
+/// Counts one waiting download until it is dropped, cancelled or not.
+struct Waiting<'a>(&'a AtomicUsize);
+
+impl<'a> Waiting<'a> {
+    fn new(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(count)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug)]
+enum Claim {
+    /// The reserve is off.
+    Unlimited,
+    Light,
+    /// `None` once returned.
+    Download(Option<OwnedSemaphorePermit>),
 }
 
 /// A checked-out connection's claim on its backend's reserve accounting.
 #[derive(Debug)]
 pub(crate) struct ReservePermit {
     reserve: Arc<StatReserve>,
-    work: Work,
+    claim: Claim,
 }
 
 impl Drop for ReservePermit {
     fn drop(&mut self) {
-        match self.work {
-            Work::Download => {
-                self.reserve.downloads.fetch_sub(1, Ordering::SeqCst);
-                self.reserve.notify.notify_waiters();
-            }
-            Work::Light => {
+        match &mut self.claim {
+            Claim::Unlimited => {}
+            Claim::Light => {
                 self.reserve.light.fetch_sub(1, Ordering::SeqCst);
+            }
+            Claim::Download(permit) => {
+                if let Some(permit) = permit.take() {
+                    self.reserve.return_permit(permit);
+                }
             }
         }
     }

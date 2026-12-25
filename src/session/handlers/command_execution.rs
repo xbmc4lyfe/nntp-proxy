@@ -1778,7 +1778,10 @@ impl ClientSession {
             lease: backend_connection,
             budget,
         } = connection;
-        let checkout_status = provider.status_counts();
+        let checkout_status = match budget.work() {
+            crate::pool::stat_reserve::Work::Light => provider.status_counts(),
+            crate::pool::stat_reserve::Work::Download => provider.download_counts(),
+        };
         let can_expand_or_use_idle =
             checkout_status.available > 0 || checkout_status.size < checkout_status.max_size;
         debug!(

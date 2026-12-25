@@ -923,38 +923,64 @@ impl DeadpoolConnectionProvider {
         crate::pool::connection_guard::IdleConnection,
         crate::connection_error::ConnectionError,
     > {
-        use crate::connection_error::ConnectionError;
+        use super::stat_reserve::Work;
 
-        let started = tokio::time::Instant::now();
-        let permit = match budget.work() {
-            super::stat_reserve::Work::Light => self.stat_reserve.light(self.max_connections_now()),
-            super::stat_reserve::Work::Download if budget.is_idle_only() => {
-                match self.stat_reserve.try_download(self.max_connections_now()) {
-                    Some(permit) => permit,
-                    None => return Err(self.backlog_skip(self.estimated_wait())),
-                }
-            }
-            super::stat_reserve::Work::Download => {
-                match self
-                    .stat_reserve
-                    .download(|| self.max_connections_now(), budget.wait())
-                    .await
-                {
-                    Some(permit) => permit,
-                    None => {
-                        self.note_pool_wait_timeout();
-                        return Err(ConnectionError::PoolExhausted {
-                            backend: self.name.to_string(),
-                            max_size: self.pool.status().max_size,
-                        });
-                    }
-                }
-            }
+        let max_connections = self.max_connections_now();
+        let (permit, budget) = match budget.work() {
+            Work::Light => (self.stat_reserve.light(max_connections), budget),
+            Work::Download => match self.stat_reserve.try_download(max_connections) {
+                Some(permit) => (permit, budget),
+                None => self.wait_for_download_share(budget).await?,
+            },
         };
-        let budget = budget.less(started.elapsed());
         self.checkout_with_budget(budget)
             .await
             .map(|conn| conn.with_reserve(permit))
+    }
+
+    /// Wait for downloads to give back part of their share, by the same rules
+    /// and with the same counters as waiting in the pool's own queue. Returns
+    /// the permit and the budget left for the checkout.
+    async fn wait_for_download_share(
+        &self,
+        budget: super::admission::CheckoutBudget,
+    ) -> Result<
+        (
+            super::stat_reserve::ReservePermit,
+            super::admission::CheckoutBudget,
+        ),
+        crate::connection_error::ConnectionError,
+    > {
+        use super::admission::{Admission, BacklogPolicy, RescueProbes};
+
+        if let BacklogPolicy::IdleOnly { probes, .. } = budget.backlog()
+            && !(probes == RescueProbes::Counted && self.load.take_rescue_probe())
+        {
+            return Err(self.backlog_skip(self.estimated_wait()));
+        }
+        if let Admission::Skip { estimated_wait } = self.admission(budget, self.download_counts()) {
+            return Err(self.backlog_skip(estimated_wait));
+        }
+        let started = tokio::time::Instant::now();
+        let permit = self
+            .stat_reserve
+            .download(|| self.max_connections_now(), budget.wait())
+            .await;
+        if let Some(permit) = permit {
+            // The backlog was weighed above; the permit's turn has come.
+            return Ok((permit, budget.less(started.elapsed()).admitted()));
+        }
+        if budget.backlog() == BacklogPolicy::LastResort {
+            self.load.note_last_resort_wait();
+            self.load.note_last_resort_timeout();
+        }
+        if let Some(summary) = self.load.note_busy_timeout() {
+            self.log_skip_summary(summary);
+        }
+        Err(crate::connection_error::ConnectionError::PoolExhausted {
+            backend: self.name.to_string(),
+            max_size: self.max_connections_now(),
+        })
     }
 
     async fn checkout_with_budget(
@@ -981,7 +1007,9 @@ impl DeadpoolConnectionProvider {
         if last_resort {
             self.load.note_last_resort_wait();
         }
-        if let super::admission::Admission::Skip { estimated_wait } = self.admission(budget) {
+        if let super::admission::Admission::Skip { estimated_wait } =
+            self.admission(budget, self.pool_counts())
+        {
             return Err(self.backlog_skip(estimated_wait));
         }
 
@@ -1015,12 +1043,45 @@ impl DeadpoolConnectionProvider {
         }
     }
 
+    /// [`Self::checkout_for_attempt`], but leave the pool's queue once
+    /// `unwanted` resolves. `None` means it left. Only waiting is given up: a
+    /// connection this checkout has started to open is finished and returned,
+    /// because dropping it would waste a login and pass its slot to the next
+    /// waiter, which could do the same.
+    pub(crate) async fn checkout_unless(
+        &self,
+        budget: super::admission::CheckoutBudget,
+        unwanted: impl std::future::Future<Output = ()>,
+    ) -> Option<
+        Result<
+            crate::pool::connection_guard::IdleConnection,
+            crate::connection_error::ConnectionError,
+        >,
+    > {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let opening = Arc::new(AtomicBool::new(false));
+        let checkout = super::deadpool_connection::OPENING
+            .scope(Arc::clone(&opening), self.checkout_for_attempt(budget));
+        tokio::pin!(checkout);
+        tokio::select! {
+            biased;
+            conn = &mut checkout => return Some(conn),
+            () = unwanted => {}
+        }
+        if opening.load(Ordering::Relaxed) {
+            Some(checkout.await)
+        } else {
+            None
+        }
+    }
+
     /// Take a connection only if one is free now, without joining the queue.
     /// `Ok(None)` means the checkout would have waited. Pool status screens
     /// out a full pool cheaply and keeps the take from jumping queued
     /// waiters; the non-blocking take then decides, so concurrent callers
     /// that all saw one free connection cannot all get it.
-    async fn checkout_if_free(
+    pub(crate) async fn checkout_if_free(
         &self,
     ) -> Result<
         Option<crate::pool::connection_guard::IdleConnection>,
@@ -1028,7 +1089,7 @@ impl DeadpoolConnectionProvider {
     > {
         use crate::connection_error::ConnectionError;
 
-        if !super::admission::has_free_slot(self.status_counts()) {
+        if !super::admission::has_free_slot(self.pool_counts()) {
             return Ok(None);
         }
         // Deadpool treats a zero wait as a non-blocking permit take.
@@ -1063,7 +1124,11 @@ impl DeadpoolConnectionProvider {
         }
     }
 
-    fn admission(&self, budget: super::admission::CheckoutBudget) -> super::admission::Admission {
+    fn admission(
+        &self,
+        budget: super::admission::CheckoutBudget,
+        counts: DeadpoolStatusCounts,
+    ) -> super::admission::Admission {
         if matches!(
             budget.backlog(),
             super::admission::BacklogPolicy::Queue | super::admission::BacklogPolicy::LastResort
@@ -1075,7 +1140,7 @@ impl DeadpoolConnectionProvider {
             return super::admission::Admission::Queue;
         };
         super::admission::admit(
-            super::admission::estimate_wait(self.status_counts(), Some(service_time)),
+            super::admission::estimate_wait(counts, Some(service_time)),
             budget,
         )
     }
@@ -1122,7 +1187,7 @@ impl DeadpoolConnectionProvider {
     fn log_skip_summary(&self, summary: super::admission::SkipSummary) {
         let status = self.status_counts();
         let service_time = self.load.service_time();
-        let estimated_wait = super::admission::estimate_wait(status, service_time);
+        let estimated_wait = self.estimated_wait();
         info!(
             pool = %self.name,
             backlog_skips = summary.backlog_skips,
@@ -1141,7 +1206,7 @@ impl DeadpoolConnectionProvider {
     /// choosing the least backlogged of several busy backends.
     #[must_use]
     pub fn estimated_wait(&self) -> std::time::Duration {
-        super::admission::estimate_wait(self.status_counts(), self.load.service_time())
+        super::admission::estimate_wait(self.download_counts(), self.load.service_time())
     }
 
     /// Record how long one command held a connection from this pool.
@@ -1226,6 +1291,7 @@ impl DeadpoolConnectionProvider {
             .download(|| self.max_connections_now(), wait)
             .await
         else {
+            self.note_pool_wait_timeout();
             return Err(crate::connection_error::ConnectionError::PoolExhausted {
                 backend: self.name.to_string(),
                 max_size: self.pool.status().max_size,
@@ -1248,7 +1314,7 @@ impl DeadpoolConnectionProvider {
     #[must_use]
     pub fn stat_reserve_size(&self) -> usize {
         if self.stat_reserve.is_enabled() {
-            self.stat_reserve.size()
+            self.stat_reserve.size(self.max_connections_now())
         } else {
             0
         }
@@ -1538,8 +1604,40 @@ impl DeadpoolConnectionProvider {
         self.name.as_ref()
     }
 
+    /// The pool's counts, with every checkout that is waiting, including
+    /// downloads waiting for the STAT reserve to leave them a connection.
     #[must_use]
     pub fn status_counts(&self) -> DeadpoolStatusCounts {
+        let counts = self.pool_counts();
+        DeadpoolStatusCounts {
+            waiting: counts.waiting.saturating_add(self.stat_reserve.waiting()),
+            ..counts
+        }
+    }
+
+    /// [`Self::status_counts`] as a new download sees them: connections it
+    /// may not take because of the STAT reserve count as in use.
+    #[must_use]
+    pub(crate) fn download_counts(&self) -> DeadpoolStatusCounts {
+        let counts = self.status_counts();
+        let Some(room) = self.stat_reserve.download_room(counts.max_size) else {
+            return counts;
+        };
+        let available = counts.available.min(room);
+        let openable = counts
+            .max_size
+            .saturating_sub(counts.size)
+            .min(room - available);
+        DeadpoolStatusCounts {
+            available,
+            size: counts.max_size.saturating_sub(openable).max(available),
+            ..counts
+        }
+    }
+
+    /// Counts for a checkout that is past the STAT reserve: light work, or a
+    /// download that has its permit.
+    fn pool_counts(&self) -> DeadpoolStatusCounts {
         let status = self.pool.status();
         DeadpoolStatusCounts {
             available: status.available,
@@ -2490,6 +2588,91 @@ mod tests {
             conn.release();
         }
         assert!(provider.checkout_for_attempt(download).await.is_ok());
+    }
+
+    /// While downloads hold their share, the reserved connection looks taken
+    /// to new downloads, and those waiting for a share are counted, served in
+    /// order, and skipped like any other backlog.
+    #[tokio::test]
+    async fn downloads_see_a_full_backend_while_the_reserve_is_free() {
+        use super::super::admission::{BacklogPolicy, CheckoutBudget, has_free_slot};
+        let addr = spawn_mock_nntp_server().await;
+        let provider = provider_with_cooldown(addr, 4, None);
+        provider.enable_stat_reserve();
+        let wait = std::time::Duration::from_secs(5);
+        let download = CheckoutBudget::new(wait, BacklogPolicy::Queue);
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            assert!(has_free_slot(provider.download_counts()));
+            held.push(provider.checkout_for_attempt(download).await.unwrap());
+        }
+        assert!(!has_free_slot(provider.download_counts()));
+        assert!(has_free_slot(provider.status_counts()), "one is reserved");
+
+        let (served, mut order) = tokio::sync::mpsc::unbounded_channel();
+        for name in ["first", "second"] {
+            let waiting = provider.status_counts().waiting;
+            let (provider_, served) = (provider.clone(), served.clone());
+            tokio::spawn(async move {
+                let conn = provider_.checkout_for_attempt(download).await.unwrap();
+                served.send((name, conn)).unwrap();
+            });
+            while provider.status_counts().waiting == waiting {
+                tokio::task::yield_now().await;
+            }
+        }
+        provider.record_service_time(std::time::Duration::from_secs(4));
+        assert_eq!(
+            provider.estimated_wait(),
+            std::time::Duration::from_secs(3),
+            "third in line for four connections"
+        );
+        let picky = CheckoutBudget::new(
+            std::time::Duration::from_secs(1),
+            BacklogPolicy::SkipAbove { percent: 100 },
+        );
+        assert!(matches!(
+            provider.checkout_for_attempt(picky).await,
+            Err(crate::connection_error::ConnectionError::Backlogged { .. })
+        ));
+
+        held.pop().unwrap().release();
+        let (name, first) = order.recv().await.unwrap();
+        assert_eq!(name, "first");
+        first.release();
+        assert_eq!(order.recv().await.unwrap().0, "second");
+        assert_eq!(provider.status_counts().waiting, 0);
+    }
+
+    /// A download that never gets a share is counted like one that timed out
+    /// in the pool's queue.
+    #[tokio::test]
+    async fn a_timed_out_wait_for_a_share_is_a_busy_timeout() {
+        use super::super::admission::{BacklogPolicy, CheckoutBudget};
+        let addr = spawn_mock_nntp_server().await;
+        let provider = provider_with_cooldown(addr, 4, None);
+        provider.enable_stat_reserve();
+        let budget = |backlog| CheckoutBudget::new(std::time::Duration::from_millis(20), backlog);
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            held.push(
+                provider
+                    .checkout_for_attempt(budget(BacklogPolicy::Queue))
+                    .await
+                    .unwrap(),
+            );
+        }
+        for backlog in [BacklogPolicy::Queue, BacklogPolicy::LastResort] {
+            assert!(matches!(
+                provider.checkout_for_attempt(budget(backlog)).await,
+                Err(crate::connection_error::ConnectionError::PoolExhausted { .. })
+            ));
+        }
+        let load = provider.load().snapshot();
+        assert_eq!(load.busy_timeouts, 2);
+        assert_eq!((load.last_resort_waits, load.last_resort_timeouts), (1, 1));
+        assert_eq!(provider.status_counts().waiting, 0);
+        drop(held);
     }
 
     /// Off by default: downloads may hold every connection.

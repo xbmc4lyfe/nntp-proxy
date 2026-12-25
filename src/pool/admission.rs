@@ -217,6 +217,19 @@ impl CheckoutBudget {
         }
     }
 
+    /// Queue from here on: whether to skip a backlogged backend has been
+    /// decided. A last resort stays one, so it is still counted as such.
+    #[must_use]
+    pub(crate) fn admitted(self) -> Self {
+        Self {
+            backlog: match self.backlog {
+                BacklogPolicy::LastResort => BacklogPolicy::LastResort,
+                _ => BacklogPolicy::Queue,
+            },
+            ..self
+        }
+    }
+
     #[must_use]
     pub const fn work(self) -> super::stat_reserve::Work {
         self.work
