@@ -192,6 +192,26 @@ async fn query_backend(
     backend: ArticleBackend,
     request: &RequestContext,
 ) -> QueryResult {
+    query_backend_while_wanted(deps, backend, request, None).await
+}
+
+/// Held by a query whose request may be answered without it. The precheck
+/// keeps the sender and never sends: dropping it says the request is answered.
+type StillWanted = tokio::sync::watch::Receiver<()>;
+
+fn is_wanted(wanted: Option<&StillWanted>) -> bool {
+    wanted.is_none_or(|wanted| wanted.has_changed().is_ok())
+}
+
+/// [`query_backend`], except that once `wanted` closes the query stops
+/// waiting for a connection and does not retry. A command already sent still
+/// runs to its reply, so the connection goes back to the pool.
+async fn query_backend_while_wanted(
+    deps: &OwnedDeps,
+    backend: ArticleBackend,
+    request: &RequestContext,
+    wanted: Option<&StillWanted>,
+) -> QueryResult {
     let backend_id = backend.backend_id();
     let Some(provider) = deps.router.backend_provider(backend_id) else {
         return QueryResult::Error;
@@ -205,7 +225,7 @@ async fn query_backend(
 
     // Retry once on backend error (fresh connection on second attempt)
     let query_result = crate::session::retry::retry_once!(
-        bounded_backend_query(deps, provider, &backend, request).await,
+        bounded_backend_query(deps, provider, &backend, request, wanted).await,
         backend = backend_id.as_index()
     )
     .unwrap_or(QueryAttemptResult::Error);
@@ -236,11 +256,12 @@ async fn bounded_backend_query(
     provider: &crate::pool::DeadpoolConnectionProvider,
     backend: &ArticleBackend,
     request: &RequestContext,
+    wanted: Option<&StillWanted>,
 ) -> Result<QueryAttemptResult, ()> {
-    let Ok(conn) = provider
-        .checkout_for_attempt(deps.router.article_admission().probe())
-        .await
-    else {
+    if !is_wanted(wanted) {
+        return Ok(QueryAttemptResult::Error);
+    }
+    let Some(conn) = checkout_while_wanted(deps, provider, wanted).await else {
         return Ok(QueryAttemptResult::Error);
     };
     // The query passes the same instant to its status-line read, so a reply
@@ -253,6 +274,33 @@ async fn bounded_backend_query(
     )
     .await
     .unwrap_or(Err(()))
+}
+
+/// Check out a connection, leaving the pool's queue once `wanted` closes.
+///
+/// Without this, a silent backend whose sibling keeps answering would gather
+/// one queued query per request, all ahead of the downloads that need its
+/// connections. A free connection is taken first and never given up, so an
+/// early answer does not cancel a login the pool had room for.
+async fn checkout_while_wanted(
+    deps: &OwnedDeps,
+    provider: &crate::pool::DeadpoolConnectionProvider,
+    wanted: Option<&StillWanted>,
+) -> Option<crate::pool::connection_guard::IdleConnection> {
+    let queued = provider.checkout_for_attempt(deps.router.article_admission().probe());
+    let Some(wanted) = wanted else {
+        return queued.await.ok();
+    };
+    if let Some(conn) = provider.checkout_if_free().await.ok()? {
+        return Some(conn);
+    }
+    let mut wanted = wanted.clone();
+    tokio::select! {
+        biased;
+        conn = queued => conn.ok(),
+        // Nothing is ever sent, so this only resolves when the sender drops.
+        _ = wanted.changed() => None,
+    }
 }
 
 /// Execute a single backend query attempt on a checked-out connection
@@ -539,28 +587,34 @@ async fn query_stat_staggered(
     let mut learned = *initial_availability;
     let mut pending = FuturesUnordered::new();
     let mut next_tier = 0;
+    // Dropped on return, which tells leftover queries the answer is in.
+    let (_answer_pending, wanted) = tokio::sync::watch::channel(());
 
-    let launch_next_tier =
-        |next_tier: &mut usize,
-         learned: &ArticleAvailability,
-         pending: &mut FuturesUnordered<tokio::task::JoinHandle<(usize, QueryResult)>>| {
-            // An empty tier (every slot already missing) passes its turn on.
-            while let Some(&tier) = tiers.get(*next_tier) {
-                let tier_index = *next_tier;
-                *next_tier += 1;
-                let before = pending.len();
-                for backend in eligible_backends_in_tier(deps, tier, learned) {
-                    let deps = deps.clone();
-                    let request = request.clone_for_background_probe();
-                    pending.push(tokio::spawn(async move {
-                        (tier_index, query_backend(&deps, backend, &request).await)
-                    }));
-                }
-                if pending.len() > before {
-                    break;
-                }
+    let launch_next_tier = |next_tier: &mut usize,
+                            learned: &ArticleAvailability,
+                            pending: &mut FuturesUnordered<
+        tokio::task::JoinHandle<(usize, QueryResult)>,
+    >| {
+        // An empty tier (every slot already missing) passes its turn on.
+        while let Some(&tier) = tiers.get(*next_tier) {
+            let tier_index = *next_tier;
+            *next_tier += 1;
+            let before = pending.len();
+            for backend in eligible_backends_in_tier(deps, tier, learned) {
+                let deps = deps.clone();
+                let request = request.clone_for_background_probe();
+                let wanted = wanted.clone();
+                pending.push(tokio::spawn(async move {
+                    let result =
+                        query_backend_while_wanted(&deps, backend, &request, Some(&wanted)).await;
+                    (tier_index, result)
+                }));
             }
-        };
+            if pending.len() > before {
+                break;
+            }
+        }
+    };
 
     launch_next_tier(&mut next_tier, &learned, &mut pending);
 
@@ -615,7 +669,8 @@ fn all_slots_missing(deps: &OwnedDeps, tiers: &[u8], learned: &ArticleAvailabili
 }
 
 /// Let queries the answer no longer needs finish in the background, so their
-/// connections go back to the pool and their `430`s are still recorded.
+/// connections go back to the pool and their `430`s are still recorded. Those
+/// still queued for a connection give up, see [`checkout_while_wanted`].
 fn drain_stat_queries(
     deps: &OwnedDeps,
     msg_id: &MessageId<'_>,
@@ -1933,6 +1988,33 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(1000),
             "waited on the silent sibling: {elapsed:?}"
+        );
+    }
+
+    /// Queries left over once the STAT is answered must not pile up behind a
+    /// silent sibling's connections, where they would queue ahead of downloads.
+    #[tokio::test]
+    async fn stat_leftover_queries_do_not_queue_on_a_silent_sibling() {
+        let (answers, _) = spawn_delayed_stat_server(MISSING, Duration::from_millis(5)).await;
+        let (silent, accepts) = spawn_silent_stat_server().await;
+        let deps = staggered_deps(&[(answers, 0, 0), (silent, 0, 0)]);
+        let silent_id = BackendId::from_index(1);
+
+        for _ in 0..20 {
+            let (outcome, _) = run_stat_staggered(&deps).await;
+            assert!(matches!(outcome, RacingQueryOutcome::Missing(_)));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert_eq!(
+            deps.router.backend_load(silent_id).map(|load| load.get()),
+            Some(1),
+            "only the query holding the one connection is left"
+        );
+        assert_eq!(
+            accepts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "no connection was opened and thrown away"
         );
     }
 
