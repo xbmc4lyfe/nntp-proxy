@@ -301,8 +301,9 @@ async fn checkout_while_wanted(
     provider: &crate::pool::DeadpoolConnectionProvider,
     wanted: Option<&StillWanted>,
 ) -> Option<crate::pool::connection_guard::IdleConnection> {
-    // The client waits for this answer, so it may use the STAT reserve. The
-    // background prefetch shares this budget but must not.
+    // A client usually waits for this answer, so it may use the STAT reserve,
+    // and so may the recheck of an article found in the availability cache.
+    // The background prefetch shares this budget but must not.
     let budget = deps.router.article_admission().probe().light();
     let Some(wanted) = wanted else {
         return provider.checkout_for_attempt(budget).await.ok();

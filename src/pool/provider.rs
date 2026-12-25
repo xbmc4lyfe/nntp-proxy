@@ -132,9 +132,11 @@ fn tick_connection_cap(
     // cooldowns shrink the pool below the cap, and a pool full at that
     // smaller size has not shown the provider accepts the cap, let alone one
     // more. With a STAT reserve, downloads stop a connection or two earlier,
-    // so holding their whole share is as full as they can make it.
-    let downloads_full =
-        status.max_size >= cap.current() && stat_reserve.download_room(status.max_size) == Some(0);
+    // so holding their whole share is as full as they can make it. A share is
+    // held from before the login, so the connections must also be open.
+    let downloads_full = status.max_size >= cap.current()
+        && status.size + stat_reserve.size(status.max_size) >= cap.current()
+        && stat_reserve.download_room(status.max_size) == Some(0);
     let demand = if downloads_full || (status.size >= cap.current() && status.available == 0) {
         PoolDemand::Saturated
     } else if client_busy == 0 && status.waiting == 0 && !checked_out_since_last_tick {
@@ -2370,6 +2372,40 @@ mod tests {
         assert_eq!(provider.connection_cap(), 5);
 
         drop(held);
+        provider.shutdown();
+    }
+
+    /// Downloads that wait on a provider that never answers hold their share
+    /// too, but have shown nothing about how many connections it accepts.
+    #[tokio::test]
+    async fn adaptive_cap_does_not_probe_while_downloads_only_wait_to_connect() {
+        use crate::pool::connection_cap::{ConnectionCapPolicy, PROBE_STEP};
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider = capped_provider(
+            silent.local_addr().unwrap(),
+            4,
+            ConnectionCapPolicy::Adaptive,
+        );
+        provider.enable_stat_reserve();
+        let start = tokio::time::Instant::now();
+        let mut downloads = tokio::task::JoinSet::new();
+        for _ in 0..6 {
+            let provider = provider.clone();
+            downloads.spawn(async move { provider.checkout_connection_guard().await.is_ok() });
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while provider.stat_reserve.download_room(4) != Some(0) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the downloads should hold their whole share");
+
+        for tick in 1..=4 {
+            provider.tick_connection_cap_at(start + PROBE_STEP * (2 * tick));
+            assert_eq!(provider.connection_cap(), 4);
+        }
+        downloads.abort_all();
         provider.shutdown();
     }
 
