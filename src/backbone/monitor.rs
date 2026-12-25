@@ -300,13 +300,7 @@ impl Detector {
         };
         let written = Arc::clone(&self.written);
         let _ = tokio::task::spawn_blocking(move || {
-            let mut last = written
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if round > *last {
-                *last = round;
-                annotate_file(&path, &notes);
-            }
+            annotate_in_order(&written, round, &path, &notes);
         })
         .await;
     }
@@ -320,9 +314,25 @@ impl Detector {
     }
 }
 
+/// Write one round's notes unless a newer round already wrote its own.
+fn annotate_in_order(
+    written: &std::sync::Mutex<u64>,
+    round: u64,
+    path: &std::path::Path,
+    notes: &[(String, String)],
+) {
+    let mut last = written
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if round > *last {
+        *last = round;
+        annotate_file(path, notes);
+    }
+}
+
 fn annotate_file(path: &std::path::Path, notes: &[(String, String)]) {
     static UNWRITABLE_REPORTED: AtomicBool = AtomicBool::new(false);
-    let date = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let date = time::UtcDateTime::now().date().to_string();
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) => {
@@ -475,4 +485,24 @@ pub(crate) fn describe(servers: &[Server], index: usize, verdict: &Verdict) -> S
     };
     note.push_str(&retention);
     note
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_older_round_never_overwrites_a_newer_one() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "[[servers]]\nname = \"beta\"\n").unwrap();
+        let written = std::sync::Mutex::new(0);
+        let note = |text: &str| vec![("beta".to_owned(), text.to_owned())];
+
+        annotate_in_order(&written, 2, file.path(), &note("newer finding"));
+        annotate_in_order(&written, 1, file.path(), &note("older finding"));
+
+        let text = std::fs::read_to_string(file.path()).unwrap();
+        assert!(text.contains("newer finding"), "{text}");
+        assert!(!text.contains("older finding"), "{text}");
+    }
 }

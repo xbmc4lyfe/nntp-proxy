@@ -15,30 +15,25 @@ const WIDTH: usize = 92;
 pub(crate) fn annotate(text: &str, server: &str, note: &str, date: &str) -> Option<String> {
     let note = &sanitize(note);
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    let (start, end) = server_block(&lines, server)?;
-    let existing: Vec<&str> = lines[start..end]
-        .iter()
-        .copied()
-        .filter(|line| is_note(line))
+    let inside = inside_strings(&lines);
+    let (start, end) = server_block(&lines, &inside, server)?;
+    let owned = |index: &usize| !inside[*index] && is_note(lines[*index]);
+    let existing: Vec<&str> = (start..end)
+        .filter(owned)
+        .map(|index| lines[index])
         .collect();
     if comparable(&note_text(&existing)) == comparable(note) {
         return None;
     }
 
-    let block: Vec<&str> = lines[start..end]
-        .iter()
-        .copied()
-        .filter(|line| !is_note(line))
-        .collect();
-    let anchor = block
-        .iter()
-        .position(|line| key_of(line) == Some("backbone"))
-        .or_else(|| {
-            block
-                .iter()
-                .position(|line| key_of(line) == Some("name"))
-                .map(|name| name + 1)
-        })?;
+    let kept: Vec<usize> = (start..end).filter(|index| !owned(index)).collect();
+    // A line inside a multi-line string is text, even if it looks like a key.
+    let key_line = |key: &str| {
+        kept.iter()
+            .position(|&index| !inside[index] && key_of(lines[index]) == Some(key))
+    };
+    let anchor = key_line("backbone").or_else(|| key_line("name").map(|name| name + 1))?;
+    let block: Vec<&str> = kept.iter().map(|&index| lines[index]).collect();
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let indent: String = block
         .get(anchor)
@@ -164,8 +159,7 @@ fn inside_strings(lines: &[&str]) -> Vec<bool> {
 }
 
 /// Line range of the `[[servers]]` block whose `name` is `server`.
-fn server_block(lines: &[&str], server: &str) -> Option<(usize, usize)> {
-    let inside = inside_strings(lines);
+fn server_block(lines: &[&str], inside: &[bool], server: &str) -> Option<(usize, usize)> {
     let header = |index: usize| {
         !inside[index] && lines[index].trim_start_matches('\u{feff}').trim() == "[[servers]]"
     };
@@ -481,6 +475,21 @@ max_connections = 10
                 .unwrap_or_else(|| panic!("the string is untouched:\n{out}"));
             assert!(rest.contains("name = \"beta\"\n# backbone-check"));
             toml::from_str::<toml::Value>(&out).expect("still parses");
+        }
+    }
+
+    #[test]
+    fn strings_in_the_servers_own_block_keep_their_value() {
+        for config in [
+            "[[servers]]\nname = \"beta\"\npassword = \"\"\"\nbackbone = \\\"x\\\"\n\"\"\"\n",
+            "[[servers]]\npassword = '''\nname = \"x\"\n'''\nname = \"beta\"\n",
+            "[[servers]]\nname = \"beta\"\npassword = '''\n# backbone-check: keep\n'''\n",
+        ] {
+            let before: toml::Value = toml::from_str(config).expect("the fixture is valid TOML");
+            let out = annotate(config, "beta", "detected omicron", "2026-11-16").unwrap();
+            assert!(out.contains("name = \"beta\"\n# backbone-check ("), "{out}");
+            let after: toml::Value = toml::from_str(&out).expect("still parses");
+            assert_eq!(before, after, "{out}");
         }
     }
 
